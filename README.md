@@ -180,6 +180,13 @@ skill-scanner scan /path/to/skill --taxonomy /path/to/taxonomy.json --threat-map
 # VirusTotal hash scan with optional unknown-file uploads
 skill-scanner scan /path/to/skill --use-virustotal --vt-upload-files
 
+# VirusTotal Private Scanning (never falls back to public upload)
+# Fail-closed: a file is only reported safe after its private analysis completes
+# with no malicious/suspicious verdict. Queued, incomplete, oversized, or failed
+# scans are reported as unscanned/failed (surfaced as findings and analyzers_failed),
+# never silently marked safe.
+skill-scanner scan /path/to/skill --use-virustotal --vt-private-scan
+
 # Use a scan policy preset (strict, balanced, permissive)
 skill-scanner scan /path/to/skill --policy strict
 
@@ -249,6 +256,7 @@ if not result.is_safe:
 | `--use-virustotal` | Enable VirusTotal binary scanner |
 | `--vt-api-key KEY` | Provide VirusTotal API key directly (optional) |
 | `--vt-upload-files` | Upload unknown binaries to VirusTotal (optional) |
+| `--vt-private-scan` | Submit binaries only to VirusTotal Private Scanning; requires a Private Scanning license and is mutually exclusive with `--vt-upload-files` |
 | `--use-aidefense` | Enable Cisco AI Defense analyzer |
 | `--aidefense-api-url URL` | Override AI Defense API URL (optional) |
 | `--use-trigger` | Enable trigger specificity analyzer |

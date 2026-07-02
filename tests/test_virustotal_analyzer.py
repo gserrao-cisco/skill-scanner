@@ -63,6 +63,21 @@ class _FakeSession:
         return self.responses.pop(0)
 
 
+class _RecordingSession:
+    def __init__(self, get_responses=None, post_responses=None):
+        self.get_responses = list(get_responses or [])
+        self.post_responses = list(post_responses or [])
+        self.requests: list[tuple[str, str]] = []
+
+    def get(self, url: str, timeout: int = 10):  # noqa: ARG002
+        self.requests.append(("GET", url))
+        return self.get_responses.pop(0)
+
+    def post(self, url: str, files=None, timeout: int = 60):  # noqa: ARG002
+        self.requests.append(("POST", url))
+        return self.post_responses.pop(0)
+
+
 @pytest.fixture
 def example_skills_dir() -> Path:
     return Path(__file__).parent.parent / "evals" / "test_skills"
@@ -138,6 +153,28 @@ def test_analyze_only_queries_binary_files_and_tracks_validated(make_skill):
     assert finding.metadata["file_hash"] == mal_hash
 
 
+def test_analyze_queries_extensionless_files_classified_as_binary(make_skill):
+    skill = make_skill({"scripts/compiled-validator": b"EXTENSIONLESS-BINARY"})
+    file_hash = hashlib.sha256(b"EXTENSIONLESS-BINARY").hexdigest()
+    analyzer = DeterministicVirusTotalAnalyzer(
+        hash_results={
+            file_hash: (
+                {
+                    "malicious": 0,
+                    "suspicious": 0,
+                    "total_engines": 64,
+                    "permalink": f"https://www.virustotal.com/gui/file/{file_hash}",
+                },
+                True,
+            )
+        }
+    )
+
+    analyzer.analyze(skill)
+
+    assert analyzer.queried_hashes == [file_hash]
+
+
 def test_analyze_unknown_hash_without_upload_returns_no_findings(make_skill):
     skill = make_skill({"assets/unknown.bin": b"UNKNOWN"})
     unknown_hash = hashlib.sha256(b"UNKNOWN").hexdigest()
@@ -148,6 +185,282 @@ def test_analyze_unknown_hash_without_upload_returns_no_findings(make_skill):
     assert analyzer.queried_hashes == [unknown_hash]
     assert findings == []
     assert analyzer.validated_binary_files == []
+
+
+def _completed_analysis_response() -> _FakeResponse:
+    return _FakeResponse(200, {"data": {"attributes": {"status": "completed"}}})
+
+
+def _clean_private_report_response(file_hash: str) -> _FakeResponse:
+    return _FakeResponse(
+        200,
+        {
+            "data": {
+                "id": file_hash,
+                "type": "private_file",
+                "attributes": {
+                    "sandbox_verdicts": {},
+                    "last_analysis_stats": {"malicious": 0, "suspicious": 0},
+                    "last_analysis_date": 1700000000,
+                },
+                "links": {"self": f"https://www.virustotal.com/api/v3/private/files/{file_hash}"},
+            }
+        },
+    )
+
+
+def test_private_scan_uploads_then_polls_to_completion(make_skill, monkeypatch):
+    monkeypatch.setattr("skill_scanner.core.analyzers.virustotal_analyzer.time.sleep", lambda _s: None)
+    skill = make_skill({"assets/unknown.bin": b"PRIVATE-UNKNOWN"})
+    file_hash = hashlib.sha256(b"PRIVATE-UNKNOWN").hexdigest()
+    analyzer = VirusTotalAnalyzer(api_key="test_key", private_scan=True)
+    analyzer.session = _RecordingSession(
+        get_responses=[
+            _FakeResponse(404),  # initial private lookup — not yet submitted
+            _completed_analysis_response(),  # poll the analysis
+            _clean_private_report_response(file_hash),  # re-query the completed report
+        ],
+        post_responses=[
+            _FakeResponse(
+                200,
+                {
+                    "data": {
+                        "id": "private-analysis-id",
+                        "type": "private_analysis",
+                        "links": {"self": "https://www.virustotal.com/api/v3/private/analyses/private-analysis-id"},
+                    }
+                },
+            )
+        ],
+    )
+
+    findings = analyzer.analyze(skill)
+
+    # Clean completed report -> no findings, but the file is only cleared AFTER polling.
+    assert findings == []
+    assert analyzer.session.requests == [
+        ("GET", f"https://www.virustotal.com/api/v3/private/files/{file_hash}"),
+        ("POST", "https://www.virustotal.com/api/v3/private/files"),
+        ("GET", "https://www.virustotal.com/api/v3/private/analyses/private-analysis-id"),
+        ("GET", f"https://www.virustotal.com/api/v3/private/files/{file_hash}"),
+    ]
+    # Never contacts a public endpoint.
+    assert all("/private/" in url for _method, url in analyzer.session.requests)
+    assert analyzer.private_analyses[0]["status"] == "report_available"
+
+
+def test_private_scan_incomplete_analysis_is_reported_unscanned(make_skill, monkeypatch):
+    monkeypatch.setattr("skill_scanner.core.analyzers.virustotal_analyzer.time.sleep", lambda _s: None)
+    skill = make_skill({"assets/unknown.bin": b"PRIVATE-PENDING"})
+    file_hash = hashlib.sha256(b"PRIVATE-PENDING").hexdigest()
+    analyzer = VirusTotalAnalyzer(api_key="test_key", private_scan=True)
+    in_progress = _FakeResponse(200, {"data": {"attributes": {"status": "queued"}}})
+    analyzer.session = _RecordingSession(
+        get_responses=[_FakeResponse(404)] + [in_progress] * analyzer.PRIVATE_POLL_MAX_RETRIES,
+        post_responses=[
+            _FakeResponse(
+                200,
+                {
+                    "data": {
+                        "id": "pending-analysis-id",
+                        "links": {"self": "https://www.virustotal.com/api/v3/private/analyses/pending-analysis-id"},
+                    }
+                },
+            )
+        ],
+    )
+
+    findings = analyzer.analyze(skill)
+
+    assert len(findings) == 1
+    assert findings[0].rule_id == "VIRUSTOTAL_PRIVATE_UNSCANNED_FILE"
+    assert findings[0].severity == Severity.MEDIUM
+    assert analyzer.private_analyses[0]["status"] == "unscanned"
+    assert analyzer.private_analyses[0]["analysis_id"] == "pending-analysis-id"
+
+
+def test_private_analysis_submission_is_in_scan_metadata(make_skill, monkeypatch):
+    monkeypatch.setattr("skill_scanner.core.analyzers.virustotal_analyzer.time.sleep", lambda _s: None)
+    from skill_scanner.core.scanner import SkillScanner
+
+    skill = make_skill({"assets/unknown.bin": b"PRIVATE-METADATA"})
+    file_hash = hashlib.sha256(b"PRIVATE-METADATA").hexdigest()
+    analyzer = VirusTotalAnalyzer(api_key="test_key", private_scan=True)
+    analyzer.session = _RecordingSession(
+        get_responses=[_FakeResponse(404), _completed_analysis_response(), _clean_private_report_response(file_hash)],
+        post_responses=[
+            _FakeResponse(
+                200,
+                {
+                    "data": {
+                        "id": "metadata-analysis-id",
+                        "type": "private_analysis",
+                        "links": {"self": "https://www.virustotal.com/api/v3/private/analyses/metadata-analysis-id"},
+                    }
+                },
+            )
+        ],
+    )
+
+    result = SkillScanner(analyzers=[analyzer]).scan_skill(skill.directory)
+
+    private_analyses = result.scan_metadata["virustotal_private_analyses"]
+    assert private_analyses[0]["status"] == "report_available"
+    assert private_analyses[0]["sha256"] == file_hash
+
+
+def test_private_scan_parses_existing_private_sandbox_verdicts(make_skill):
+    skill = make_skill({"assets/payload.bin": b"PRIVATE-MALICIOUS"})
+    file_hash = hashlib.sha256(b"PRIVATE-MALICIOUS").hexdigest()
+    analyzer = VirusTotalAnalyzer(api_key="test_key", private_scan=True)
+    analyzer.session = _RecordingSession(
+        get_responses=[
+            _FakeResponse(
+                200,
+                {
+                    "data": {
+                        "id": file_hash,
+                        "type": "private_file",
+                        "attributes": {
+                            "sandbox_verdicts": {
+                                "sandbox-a": {"category": "malicious", "confidence": 90},
+                                "sandbox-b": {"category": "suspicious", "confidence": 60},
+                            }
+                        },
+                        "links": {"self": f"https://www.virustotal.com/api/v3/private/files/{file_hash}"},
+                    }
+                },
+            )
+        ]
+    )
+
+    findings = analyzer.analyze(skill)
+
+    assert analyzer.session.requests == [("GET", f"https://www.virustotal.com/api/v3/private/files/{file_hash}")]
+    assert len(findings) == 1
+    assert findings[0].rule_id == "VIRUSTOTAL_PRIVATE_MALICIOUS_FILE"
+    assert findings[0].severity == Severity.HIGH
+    assert findings[0].metadata["private_scan"] is True
+    assert analyzer.private_analyses[0]["status"] == "report_available"
+    assert analyzer.private_analyses[0]["malicious_sandboxes"] == 1
+    assert analyzer.private_analyses[0]["suspicious_sandboxes"] == 1
+
+
+def test_private_scan_incomplete_existing_report_is_not_cleared_safe(make_skill):
+    # An existing private-store report with no verdicts AND no completion
+    # timestamp is still analyzing; it must not be trusted as clean.
+    skill = make_skill({"assets/pending.bin": b"PRIVATE-EXISTING-PENDING"})
+    file_hash = hashlib.sha256(b"PRIVATE-EXISTING-PENDING").hexdigest()
+    analyzer = VirusTotalAnalyzer(api_key="test_key", private_scan=True)
+    analyzer.session = _RecordingSession(
+        get_responses=[
+            _FakeResponse(
+                200,
+                {
+                    "data": {
+                        "id": file_hash,
+                        "type": "private_file",
+                        # No verdicts and no last_analysis_date -> analysis in progress.
+                        "attributes": {"sandbox_verdicts": {}, "last_analysis_stats": {}},
+                        "links": {"self": f"https://www.virustotal.com/api/v3/private/files/{file_hash}"},
+                    }
+                },
+            )
+        ]
+    )
+
+    findings = analyzer.analyze(skill)
+
+    assert len(findings) == 1
+    assert findings[0].rule_id == "VIRUSTOTAL_PRIVATE_UNSCANNED_FILE"
+    assert findings[0].severity == Severity.MEDIUM
+    assert analyzer.private_analyses[0]["status"] == "unscanned"
+    assert analyzer.session.requests == [("GET", f"https://www.virustotal.com/api/v3/private/files/{file_hash}")]
+
+
+def test_private_scan_flags_antivirus_only_detection(make_skill):
+    skill = make_skill({"assets/payload.bin": b"PRIVATE-AV-MALICIOUS"})
+    file_hash = hashlib.sha256(b"PRIVATE-AV-MALICIOUS").hexdigest()
+    analyzer = VirusTotalAnalyzer(api_key="test_key", private_scan=True)
+    analyzer.session = _RecordingSession(
+        get_responses=[
+            _FakeResponse(
+                200,
+                {
+                    "data": {
+                        "id": file_hash,
+                        "type": "private_file",
+                        # Antivirus detections but no sandbox verdicts.
+                        "attributes": {"last_analysis_stats": {"malicious": 5, "suspicious": 0}},
+                        "links": {"self": f"https://www.virustotal.com/api/v3/private/files/{file_hash}"},
+                    }
+                },
+            )
+        ]
+    )
+
+    findings = analyzer.analyze(skill)
+
+    assert len(findings) == 1
+    assert findings[0].rule_id == "VIRUSTOTAL_PRIVATE_MALICIOUS_FILE"
+    assert findings[0].severity == Severity.HIGH
+    assert findings[0].metadata["malicious_av"] == 5
+    assert analyzer.private_analyses[0]["malicious_av"] == 5
+    assert analyzer.session.requests == [("GET", f"https://www.virustotal.com/api/v3/private/files/{file_hash}")]
+
+
+def test_private_scan_oversized_file_reported_unscanned(make_skill):
+    skill = make_skill({"assets/big.bin": b"OVERSIZED-BINARY-CONTENT"})
+    file_hash = hashlib.sha256(b"OVERSIZED-BINARY-CONTENT").hexdigest()
+    analyzer = VirusTotalAnalyzer(api_key="test_key", private_scan=True)
+    analyzer.PRIVATE_DIRECT_UPLOAD_LIMIT = 4  # force the oversized path
+    analyzer.session = _RecordingSession(
+        get_responses=[
+            _FakeResponse(404),  # not in private store
+            _FakeResponse(500),  # large-file upload URL unavailable
+        ]
+    )
+
+    findings = analyzer.analyze(skill)
+
+    assert len(findings) == 1
+    assert findings[0].rule_id == "VIRUSTOTAL_PRIVATE_UNSCANNED_FILE"
+    assert findings[0].severity == Severity.MEDIUM
+    assert analyzer.private_analyses[0]["status"] == "unscanned"
+    assert analyzer.session.requests == [
+        ("GET", f"https://www.virustotal.com/api/v3/private/files/{file_hash}"),
+        ("GET", "https://www.virustotal.com/api/v3/private/files/upload_url"),
+    ]
+    assert all("/private/" in url for _method, url in analyzer.session.requests)
+
+
+def test_private_scan_error_populates_analyzers_failed_and_is_not_silently_safe(make_skill):
+    from skill_scanner.core.scanner import SkillScanner
+
+    skill = make_skill({"assets/unknown.bin": b"PRIVATE-ERROR"})
+    analyzer = VirusTotalAnalyzer(api_key="test_key", private_scan=True)
+    analyzer.session = _RecordingSession(get_responses=[_FakeResponse(403)])  # license/auth failure
+
+    result = SkillScanner(analyzers=[analyzer]).scan_skill(skill.directory)
+
+    assert any(f["analyzer"] == "virustotal_analyzer" for f in result.analyzers_failed)
+    assert any(f.rule_id == "VIRUSTOTAL_PRIVATE_SCAN_FAILED" for f in result.findings)
+    assert analyzer.last_error is not None
+
+
+def test_public_upload_and_private_scan_are_mutually_exclusive():
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        VirusTotalAnalyzer(api_key="test_key", upload_files=True, private_scan=True)
+
+
+def test_private_scan_permission_error_does_not_fall_back_to_public_api():
+    analyzer = VirusTotalAnalyzer(api_key="test_key", private_scan=True)
+    analyzer.session = _RecordingSession(get_responses=[_FakeResponse(403)])
+
+    with pytest.raises(PermissionError, match="Private Scanning access"):
+        analyzer._query_private_file("d" * 64)
+
+    assert analyzer.session.requests == [("GET", f"https://www.virustotal.com/api/v3/private/files/{'d' * 64}")]
 
 
 @pytest.mark.parametrize(

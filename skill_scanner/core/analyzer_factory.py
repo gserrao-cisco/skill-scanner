@@ -96,6 +96,7 @@ def build_analyzers(
     use_virustotal: bool = False,
     vt_api_key: str | None = None,
     vt_upload_files: bool = False,
+    vt_private_scan: bool = False,
     use_aidefense: bool = False,
     aidefense_api_key: str | None = None,
     aidefense_api_url: str | None = None,
@@ -181,7 +182,14 @@ def build_analyzers(
             if not key:
                 logger.warning("VirusTotal requested but no API key.  Set VIRUSTOTAL_API_KEY or pass vt_api_key")
             else:
-                analyzers.append(VirusTotalAnalyzer(api_key=key, enabled=True, upload_files=vt_upload_files))
+                analyzers.append(
+                    VirusTotalAnalyzer(
+                        api_key=key,
+                        enabled=True,
+                        upload_files=vt_upload_files,
+                        private_scan=vt_private_scan,
+                    )
+                )
         except (ImportError, ValueError, TypeError) as exc:
             logger.warning("Could not load VirusTotal analyzer: %s", exc)
 

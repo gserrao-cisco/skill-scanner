@@ -117,6 +117,7 @@ class SkillScanner:
         use_virustotal: bool = False,
         virustotal_api_key: str | None = None,
         virustotal_upload_files: bool = False,
+        virustotal_private_scan: bool = False,
         policy: ScanPolicy | None = None,
     ):
         """
@@ -128,6 +129,7 @@ class SkillScanner:
             virustotal_api_key: VirusTotal API key (required if use_virustotal=True)
             virustotal_upload_files: If True, upload unknown files to VT. If False (default),
                                     only check existing hashes
+            virustotal_private_scan: If True, use VirusTotal Private Scanning endpoints only.
             policy: Scan policy for org-specific allowlists and rule scoping.
                 If None, loads built-in defaults.
         """
@@ -142,7 +144,10 @@ class SkillScanner:
                 from .analyzers.virustotal_analyzer import VirusTotalAnalyzer
 
                 vt_analyzer = VirusTotalAnalyzer(
-                    api_key=virustotal_api_key, enabled=True, upload_files=virustotal_upload_files
+                    api_key=virustotal_api_key,
+                    enabled=True,
+                    upload_files=virustotal_upload_files,
+                    private_scan=virustotal_private_scan,
                 )
                 self.analyzers.append(vt_analyzer)
         else:
@@ -224,7 +229,7 @@ class SkillScanner:
             validated_binary_files: set[str] = set()
             llm_analyzers: list[BaseAnalyzer] = []
             unreferenced_scripts: list[str] = []
-            llm_scan_meta: dict[str, Any] = {}
+            analyzer_scan_meta: dict[str, Any] = {}
 
             for analyzer in self.analyzers:
                 # Defer LLM analyzers to Phase 2
@@ -237,6 +242,12 @@ class SkillScanner:
 
                 if hasattr(analyzer, "validated_binary_files"):
                     validated_binary_files.update(analyzer.validated_binary_files)
+                if hasattr(analyzer, "private_analyses") and analyzer.private_analyses:
+                    analyzer_scan_meta["virustotal_private_analyses"] = analyzer.private_analyses
+
+                # Track analyzer failures for machine-readable output (fail-closed).
+                if hasattr(analyzer, "last_error") and analyzer.last_error:
+                    analyzers_failed.append({"analyzer": analyzer.get_name(), "error": analyzer.last_error})
 
                 # Collect unreferenced scripts from the static analyzer for
                 # LLM enrichment (no longer emitted as standalone findings).
@@ -279,8 +290,8 @@ class SkillScanner:
 
                     # Capture skill-level LLM assessment for scan_metadata
                     if hasattr(analyzer, "last_overall_assessment"):
-                        llm_scan_meta["llm_overall_assessment"] = analyzer.last_overall_assessment
-                        llm_scan_meta["llm_primary_threats"] = getattr(analyzer, "last_primary_threats", [])
+                        analyzer_scan_meta["llm_overall_assessment"] = analyzer.last_overall_assessment
+                        analyzer_scan_meta["llm_primary_threats"] = getattr(analyzer, "last_primary_threats", [])
 
             # Post-process findings: Suppress BINARY_FILE_DETECTED for VirusTotal-validated files
             if validated_binary_files:
@@ -312,8 +323,8 @@ class SkillScanner:
 
             # Attach policy fingerprint metadata for traceability (policy-controlled).
             policy_meta = self._policy_fingerprint_metadata()
-            if llm_scan_meta:
-                policy_meta.update(llm_scan_meta)
+            if analyzer_scan_meta:
+                policy_meta.update(analyzer_scan_meta)
             self._annotate_findings_with_policy(all_findings, policy_meta)
 
         finally:

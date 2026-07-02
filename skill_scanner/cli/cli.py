@@ -124,6 +124,7 @@ def _build_analyzers(policy: ScanPolicy, args: argparse.Namespace, status: Calla
         use_virustotal=getattr(args, "use_virustotal", False),
         vt_api_key=getattr(args, "vt_api_key", None),
         vt_upload_files=getattr(args, "vt_upload_files", False),
+        vt_private_scan=getattr(args, "vt_private_scan", False),
         use_aidefense=getattr(args, "use_aidefense", False),
         aidefense_api_key=getattr(args, "aidefense_api_key", None),
         aidefense_api_url=getattr(args, "aidefense_api_url", None),
@@ -140,8 +141,11 @@ def _build_analyzers(policy: ScanPolicy, args: argparse.Namespace, status: Calla
             status("Using behavioral analyzer (static dataflow analysis)")
         elif name == "llm":
             status(f"Using LLM analyzer with model: {getattr(a, 'model', 'unknown')}")
-        elif name == "virustotal":
-            mode = "with file uploads" if getattr(a, "upload_files", False) else "hash-only mode"
+        elif name == "virustotal_analyzer":
+            if getattr(a, "private_scan", False):
+                mode = "private scanning"
+            else:
+                mode = "with public file uploads" if getattr(a, "upload_files", False) else "hash-only mode"
             status(f"Using VirusTotal binary file scanner ({mode})")
         elif name == "aidefense":
             status("Using AI Defense analyzer")
@@ -924,7 +928,15 @@ def _add_common_scan_flags(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--use-llm", action="store_true", help="Enable LLM-based semantic analysis (requires API key)")
     parser.add_argument("--use-virustotal", action="store_true", help="Enable VirusTotal scanning (requires API key)")
     parser.add_argument("--vt-api-key", help="VirusTotal API key (or set VIRUSTOTAL_API_KEY)")
-    parser.add_argument("--vt-upload-files", action="store_true", help="Upload unknown files to VirusTotal")
+    vt_upload_group = parser.add_mutually_exclusive_group()
+    vt_upload_group.add_argument(
+        "--vt-upload-files", action="store_true", help="Upload unknown files to public VirusTotal"
+    )
+    vt_upload_group.add_argument(
+        "--vt-private-scan",
+        action="store_true",
+        help="Submit binary files only to VirusTotal Private Scanning (requires a Private Scanning license)",
+    )
     parser.add_argument("--use-aidefense", action="store_true", help="Enable AI Defense analyzer (requires API key)")
     parser.add_argument("--aidefense-api-key", help="AI Defense API key (or set AI_DEFENSE_API_KEY)")
     parser.add_argument("--aidefense-api-url", help="AI Defense API URL (optional, defaults to US region)")

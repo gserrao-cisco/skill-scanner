@@ -23,6 +23,7 @@ like Python, JavaScript, or Markdown files.
 
 import hashlib
 import logging
+import time
 from pathlib import Path
 
 import httpx
@@ -135,7 +136,21 @@ class VirusTotalAnalyzer(BaseAnalyzer):
         ".tex",
     }
 
-    def __init__(self, api_key: str | None = None, enabled: bool = True, upload_files: bool = False):
+    # Files larger than this cannot be submitted to the standard private upload
+    # endpoint and must use the large-file upload URL endpoint instead.
+    PRIVATE_DIRECT_UPLOAD_LIMIT = 32 * 1024 * 1024
+
+    # Polling budget for private analyses (mirrors the public upload path).
+    PRIVATE_POLL_MAX_RETRIES = 6
+    PRIVATE_POLL_INTERVAL_SECONDS = 10
+
+    def __init__(
+        self,
+        api_key: str | None = None,
+        enabled: bool = True,
+        upload_files: bool = False,
+        private_scan: bool = False,
+    ):
         """
         Initialize VirusTotal analyzer.
 
@@ -144,12 +159,20 @@ class VirusTotalAnalyzer(BaseAnalyzer):
             enabled: Whether the analyzer is enabled (default: True)
             upload_files: If True, upload files to VT for scanning. If False (default),
                          only check existing hashes (more privacy-friendly)
+            private_scan: If True, use only VirusTotal Private Scanning endpoints.
+                         Mutually exclusive with upload_files.
         """
+        if upload_files and private_scan:
+            raise ValueError("Public VirusTotal uploads and private scans are mutually exclusive")
+
         super().__init__("virustotal_analyzer")
         self.api_key = api_key
         self.enabled = enabled and api_key is not None
         self.upload_files = upload_files
+        self.private_scan = private_scan
         self.validated_binary_files: list[str] = []  # Track files validated as safe by VirusTotal
+        self.private_analyses: list[dict] = []
+        self.last_error: str | None = None  # Read by the scanner for analyzers_failed
         self.base_url = "https://www.virustotal.com/api/v3"
         self.session = httpx.Client()
 
@@ -178,9 +201,11 @@ class VirusTotalAnalyzer(BaseAnalyzer):
 
         findings = []
         validated_files = []  # Track files validated as safe
+        self.private_analyses = []
+        self.last_error = None
 
         # Only scan binary files
-        binary_files = [f for f in skill.files if self._is_binary_file(f.relative_path)]
+        binary_files = [f for f in skill.files if f.file_type == "binary" or self._is_binary_file(f.relative_path)]
 
         for skill_file in binary_files:
             try:
@@ -188,6 +213,25 @@ class VirusTotalAnalyzer(BaseAnalyzer):
                 file_hash = self._calculate_sha256(file_path)
 
                 logger.info("Checking file: %s (SHA256: %s)", skill_file.relative_path, file_hash)
+
+                if self.private_scan:
+                    try:
+                        findings.extend(self._scan_private_file(skill_file, file_path, file_hash))
+                    except (PermissionError, RuntimeError) as private_error:
+                        # Fail closed: a private scan that could not run must never
+                        # be treated as a clean result. Surface it as an analyzer
+                        # failure and an explicit finding, never falling back to the
+                        # public API.
+                        logger.error(
+                            "VirusTotal private scan failed for %s: %s",
+                            skill_file.relative_path,
+                            private_error,
+                        )
+                        self.last_error = str(private_error)
+                        findings.append(
+                            self._create_private_failure_finding(skill_file, file_hash, private_error)
+                        )
+                    continue
 
                 vt_result, hash_found = self._query_virustotal(file_hash)
 
@@ -236,6 +280,238 @@ class VirusTotalAnalyzer(BaseAnalyzer):
         self.validated_binary_files = validated_files
 
         return findings
+
+    def _scan_private_file(self, skill_file, file_path: Path, file_hash: str) -> list[Finding]:
+        """Scan one binary file using Private Scanning only.
+
+        Fail-closed: a file is only treated as clean once a private analysis has
+        completed with no malicious/suspicious verdict. Queued, incomplete, or
+        oversized files are recorded as unscanned; hard errors are raised for the
+        caller to surface. This method never contacts a public endpoint.
+        """
+        private_result = self._query_private_file(file_hash)
+
+        if private_result is None:
+            submission = self._upload_private_file(file_path)
+            if submission is None:
+                # Too large for direct upload and no large-file endpoint available.
+                self._record_private_analysis(skill_file, file_hash, status="unscanned")
+                return [
+                    self._create_unscanned_finding(
+                        skill_file,
+                        file_hash,
+                        "File exceeds the private direct-upload limit and could not be submitted.",
+                    )
+                ]
+
+            analysis_id = submission["analysis_id"]
+            if not self._poll_private_analysis(analysis_id):
+                self._record_private_analysis(
+                    skill_file, file_hash, status="unscanned", analysis_id=analysis_id,
+                    analysis_url=submission["analysis_url"],
+                )
+                return [
+                    self._create_unscanned_finding(
+                        skill_file,
+                        file_hash,
+                        "Private analysis did not complete before the polling budget was exhausted.",
+                    )
+                ]
+
+            private_result = self._query_private_file(file_hash)
+            if private_result is None:
+                self._record_private_analysis(
+                    skill_file, file_hash, status="unscanned", analysis_id=analysis_id,
+                    analysis_url=submission["analysis_url"],
+                )
+                return [
+                    self._create_unscanned_finding(
+                        skill_file, file_hash, "Private analysis completed but no report was available."
+                    )
+                ]
+
+        malicious = private_result["malicious_sandboxes"] + private_result["malicious_av"]
+        suspicious = private_result["suspicious_sandboxes"] + private_result["suspicious_av"]
+
+        # Any positive verdict is flagged regardless of completion state.
+        if malicious > 0 or suspicious > 0:
+            self._record_private_analysis(
+                skill_file,
+                file_hash,
+                status="report_available",
+                analysis_url=private_result["analysis_url"],
+                extra={
+                    "malicious_sandboxes": private_result["malicious_sandboxes"],
+                    "suspicious_sandboxes": private_result["suspicious_sandboxes"],
+                    "malicious_av": private_result["malicious_av"],
+                    "suspicious_av": private_result["suspicious_av"],
+                },
+            )
+            return [self._create_private_finding(skill_file=skill_file, file_hash=file_hash, private_result=private_result)]
+
+        # Fail closed: only clear a file as clean once its analysis has completed.
+        # An existing private-store report with no completion timestamp is still
+        # in progress and must not be trusted as safe.
+        if private_result["last_analysis_date"] is None:
+            self._record_private_analysis(
+                skill_file, file_hash, status="unscanned", analysis_url=private_result["analysis_url"]
+            )
+            return [
+                self._create_unscanned_finding(
+                    skill_file,
+                    file_hash,
+                    "A private report exists but its analysis has not completed yet.",
+                )
+            ]
+
+        self._record_private_analysis(
+            skill_file,
+            file_hash,
+            status="report_available",
+            analysis_url=private_result["analysis_url"],
+            extra={
+                "malicious_sandboxes": private_result["malicious_sandboxes"],
+                "suspicious_sandboxes": private_result["suspicious_sandboxes"],
+                "malicious_av": private_result["malicious_av"],
+                "suspicious_av": private_result["suspicious_av"],
+            },
+        )
+        return []
+
+    def _record_private_analysis(
+        self,
+        skill_file,
+        file_hash: str,
+        *,
+        status: str,
+        analysis_id: str | None = None,
+        analysis_url: str | None = None,
+        extra: dict | None = None,
+    ) -> None:
+        """Append a private-analysis record for scan_metadata surfacing."""
+        record = {
+            "file_path": skill_file.relative_path,
+            "sha256": file_hash,
+            "analysis_id": analysis_id,
+            "status": status,
+        }
+        if analysis_url is not None:
+            record["analysis_url"] = analysis_url
+        if extra:
+            record.update(extra)
+        self.private_analyses.append(record)
+
+    def _query_private_file(self, file_hash: str) -> dict | None:
+        """Return a completed private report, or None when the hash has not been submitted privately."""
+        try:
+            response = self.session.get(f"{self.base_url}/private/files/{file_hash}", timeout=10)
+        except httpx.RequestError as e:
+            raise RuntimeError(f"VirusTotal private file lookup failed: {e}") from e
+
+        if response.status_code == 404:
+            return None
+        if response.status_code in (401, 403):
+            raise PermissionError("VirusTotal API key does not have Private Scanning access")
+        if response.status_code != 200:
+            raise RuntimeError(f"VirusTotal private file lookup returned status {response.status_code}")
+
+        data = response.json().get("data", {})
+        attributes = data.get("attributes", {})
+        verdicts = attributes.get("sandbox_verdicts", {})
+        categories = [verdict.get("category") for verdict in verdicts.values()]
+        av_stats = attributes.get("last_analysis_stats", {})
+        return {
+            "malicious_sandboxes": categories.count("malicious"),
+            "suspicious_sandboxes": categories.count("suspicious"),
+            "total_sandboxes": len(categories),
+            "malicious_av": av_stats.get("malicious", 0),
+            "suspicious_av": av_stats.get("suspicious", 0),
+            "last_analysis_date": attributes.get("last_analysis_date"),
+            "analysis_url": data.get("links", {}).get("self", f"{self.base_url}/private/files/{file_hash}"),
+        }
+
+    def _poll_private_analysis(self, analysis_id: str) -> bool:
+        """Poll a private analysis until it completes.
+
+        Returns True if the analysis reached completed status within the polling
+        budget, False otherwise. Raises on license/auth/network/status errors.
+        """
+        for _ in range(self.PRIVATE_POLL_MAX_RETRIES):
+            time.sleep(self.PRIVATE_POLL_INTERVAL_SECONDS)
+            try:
+                response = self.session.get(f"{self.base_url}/private/analyses/{analysis_id}", timeout=10)
+            except httpx.RequestError as e:
+                raise RuntimeError(f"VirusTotal private analysis poll failed: {e}") from e
+
+            if response.status_code in (401, 403):
+                raise PermissionError("VirusTotal API key does not have Private Scanning access")
+            if response.status_code != 200:
+                raise RuntimeError(f"VirusTotal private analysis poll returned status {response.status_code}")
+
+            status = response.json().get("data", {}).get("attributes", {}).get("status")
+            if status == "completed":
+                return True
+
+        return False
+
+    def _get_private_upload_url(self) -> str | None:
+        """Fetch a large-file upload URL for private files, or None if unavailable."""
+        try:
+            response = self.session.get(f"{self.base_url}/private/files/upload_url", timeout=10)
+        except httpx.RequestError as e:
+            raise RuntimeError(f"VirusTotal private upload URL request failed: {e}") from e
+
+        if response.status_code in (401, 403):
+            raise PermissionError("VirusTotal API key does not have Private Scanning access")
+        if response.status_code != 200:
+            logger.warning("VirusTotal private upload URL request returned status %d", response.status_code)
+            return None
+
+        return response.json().get("data")
+
+    def _upload_private_file(self, file_path: Path) -> dict | None:
+        """Submit a file to VirusTotal Private Scanning without any public fallback.
+
+        Files over the direct-upload limit use the private large-file upload URL
+        endpoint. Returns None only when the file cannot be submitted at all.
+        """
+        file_size = file_path.stat().st_size
+        if file_size > self.PRIVATE_DIRECT_UPLOAD_LIMIT:
+            upload_url = self._get_private_upload_url()
+            if upload_url is None:
+                logger.warning(
+                    "File too large for private upload and no large-file endpoint available: %s (%d bytes)",
+                    file_path.name,
+                    file_size,
+                )
+                return None
+            post_target = upload_url
+        else:
+            post_target = f"{self.base_url}/private/files"
+
+        try:
+            with open(file_path, "rb") as f:
+                response = self.session.post(
+                    post_target,
+                    files={"file": (file_path.name, f)},
+                    timeout=60,
+                )
+        except httpx.RequestError as e:
+            raise RuntimeError(f"VirusTotal private upload failed: {e}") from e
+
+        if response.status_code in (401, 403):
+            raise PermissionError("VirusTotal API key does not have Private Scanning access")
+        if response.status_code != 200:
+            raise RuntimeError(f"VirusTotal private upload returned status {response.status_code}")
+
+        data = response.json().get("data", {})
+        analysis_id = data.get("id")
+        if not analysis_id:
+            raise RuntimeError("VirusTotal private upload did not return an analysis ID")
+
+        analysis_url = data.get("links", {}).get("self", f"{self.base_url}/private/analyses/{analysis_id}")
+        logger.info("File submitted to VirusTotal Private Scanning. Analysis ID: %s", analysis_id)
+        return {"analysis_id": analysis_id, "analysis_url": analysis_url}
 
     def _is_binary_file(self, file_path: str) -> bool:
         """
@@ -459,5 +735,97 @@ class VirusTotalAnalyzer(BaseAnalyzer):
                 "confidence": 0.95 if malicious_count >= 5 else 0.8,
                 "references": [f"https://www.virustotal.com/gui/file/{file_hash}"],
                 "file_hash": file_hash,
+            },
+        )
+
+    def _create_private_finding(self, skill_file, file_hash: str, private_result: dict) -> Finding:
+        """Create a finding from private antivirus and sandbox verdicts."""
+        malicious_sandboxes = private_result["malicious_sandboxes"]
+        suspicious_sandboxes = private_result["suspicious_sandboxes"]
+        malicious_av = private_result["malicious_av"]
+        suspicious_av = private_result["suspicious_av"]
+        malicious = malicious_sandboxes + malicious_av
+        suspicious = suspicious_sandboxes + suspicious_av
+        severity = Severity.HIGH if malicious > 0 else Severity.MEDIUM
+
+        return Finding(
+            id=f"VT_PRIVATE_{file_hash[:8]}",
+            rule_id="VIRUSTOTAL_PRIVATE_MALICIOUS_FILE",
+            category=ThreatCategory.MALWARE,
+            severity=severity,
+            title=f"Suspicious private scan verdict: {skill_file.relative_path}",
+            description=(
+                "VirusTotal Private Scanning flagged this file: "
+                f"{malicious_av} malicious / {suspicious_av} suspicious antivirus verdicts and "
+                f"{malicious_sandboxes} malicious / {suspicious_sandboxes} suspicious sandbox verdicts. "
+                f"SHA256: {file_hash}"
+            ),
+            file_path=skill_file.relative_path,
+            snippet=f"File hash: {file_hash}",
+            remediation="Remove or manually investigate the file before using this skill.",
+            analyzer="virustotal",
+            metadata={
+                "confidence": 0.9 if malicious > 0 else 0.7,
+                "references": [private_result["analysis_url"]],
+                "file_hash": file_hash,
+                "private_scan": True,
+                "malicious_sandboxes": malicious_sandboxes,
+                "suspicious_sandboxes": suspicious_sandboxes,
+                "malicious_av": malicious_av,
+                "suspicious_av": suspicious_av,
+            },
+        )
+
+    def _create_unscanned_finding(self, skill_file, file_hash: str, reason: str) -> Finding:
+        """Create a MEDIUM finding for a binary that could not be verified by private scanning.
+
+        Mirrors the analyzability convention (UNANALYZABLE_BINARY): what the
+        scanner cannot inspect is flagged, not trusted.
+        """
+        return Finding(
+            id=f"VT_PRIVATE_UNSCANNED_{file_hash[:8]}",
+            rule_id="VIRUSTOTAL_PRIVATE_UNSCANNED_FILE",
+            category=ThreatCategory.POLICY_VIOLATION,
+            severity=Severity.MEDIUM,
+            title=f"Unscanned binary file: {skill_file.relative_path}",
+            description=(
+                "VirusTotal Private Scanning could not produce a verdict for this file. "
+                f"{reason} The file has not been confirmed safe. SHA256: {file_hash}"
+            ),
+            file_path=skill_file.relative_path,
+            snippet=f"File hash: {file_hash}",
+            remediation="Re-run the private scan once results are available, or manually review the file before use.",
+            analyzer="virustotal",
+            metadata={
+                "file_hash": file_hash,
+                "private_scan": True,
+                "unscanned": True,
+                "reason": reason,
+            },
+        )
+
+    def _create_private_failure_finding(self, skill_file, file_hash: str, error: Exception) -> Finding:
+        """Create an INFO finding when a private scan request fails (fail-closed signal)."""
+        return Finding(
+            id=f"VT_PRIVATE_FAILED_{file_hash[:8]}",
+            rule_id="VIRUSTOTAL_PRIVATE_SCAN_FAILED",
+            category=ThreatCategory.POLICY_VIOLATION,
+            severity=Severity.INFO,
+            title=f"VirusTotal private scan failed: {skill_file.relative_path}",
+            description=(
+                f"The VirusTotal Private Scanning request failed and could not verify this file: {error}. "
+                f"The file has not been confirmed safe. SHA256: {file_hash}"
+            ),
+            file_path=skill_file.relative_path,
+            snippet=f"File hash: {file_hash}",
+            remediation=(
+                "Check the VirusTotal Private Scanning license, API key, and network connectivity, "
+                "then re-run the scan. This file was not scanned."
+            ),
+            analyzer="virustotal",
+            metadata={
+                "file_hash": file_hash,
+                "private_scan": True,
+                "error": str(error),
             },
         )

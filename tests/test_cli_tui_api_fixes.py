@@ -140,6 +140,93 @@ class TestLLMProviderForwarding:
             assert mock_build.call_args.kwargs.get("llm_max_tokens") is None
 
 
+class TestVirusTotalPrivateScanCLI:
+    def test_private_scan_flag_is_parsed(self):
+        from skill_scanner.cli.cli import build_parser
+
+        args = build_parser().parse_args(["scan", "/tmp/skill", "--use-virustotal", "--vt-private-scan"])
+
+        assert args.vt_private_scan is True
+        assert args.vt_upload_files is False
+
+    def test_private_and_public_upload_flags_are_mutually_exclusive(self):
+        from skill_scanner.cli.cli import build_parser
+
+        with pytest.raises(SystemExit):
+            build_parser().parse_args(["scan", "/tmp/skill", "--vt-upload-files", "--vt-private-scan"])
+
+    def test_private_scan_flag_is_forwarded_to_analyzer_factory(self):
+        from skill_scanner.cli.cli import _build_analyzers
+
+        args = argparse.Namespace(
+            use_behavioral=False,
+            use_llm=False,
+            use_virustotal=True,
+            vt_api_key="test-key",
+            vt_upload_files=False,
+            vt_private_scan=True,
+            use_aidefense=False,
+            use_trigger=False,
+            llm_consensus_runs=1,
+        )
+
+        with patch("skill_scanner.cli.cli.build_analyzers", return_value=[]) as mock_build:
+            _build_analyzers(ScanPolicy.default(), args, lambda _message: None)
+
+        assert mock_build.call_args.kwargs["vt_private_scan"] is True
+
+
+class TestVirusTotalPrivateScanAPI:
+    def test_scan_request_accepts_private_scan_flag(self):
+        from skill_scanner.api.router import ScanRequest
+
+        assert ScanRequest(skill_directory="/tmp/skill", vt_private_scan=True).vt_private_scan is True
+        assert ScanRequest(skill_directory="/tmp/skill").vt_private_scan is False
+
+    def test_batch_request_accepts_private_scan_flag(self):
+        from skill_scanner.api.router import BatchScanRequest
+
+        assert BatchScanRequest(skills_directory="/tmp/skills", vt_private_scan=True).vt_private_scan is True
+
+    def test_build_analyzers_forwards_private_scan(self):
+        from skill_scanner.api import router
+
+        with patch("skill_scanner.api.router.build_analyzers", return_value=[]) as mock_build:
+            router._build_analyzers(
+                ScanPolicy.default(), use_virustotal=True, vt_api_key="test-key", vt_private_scan=True
+            )
+
+        assert mock_build.call_args.kwargs["vt_private_scan"] is True
+
+    def test_build_analyzers_rejects_public_and_private_together(self):
+        from skill_scanner.api import router
+
+        with pytest.raises(ValueError, match="mutually exclusive"):
+            router._build_analyzers(
+                ScanPolicy.default(),
+                use_virustotal=True,
+                vt_api_key="test-key",
+                vt_upload_files=True,
+                vt_private_scan=True,
+            )
+
+    def test_scan_response_exposes_scan_metadata(self):
+        from skill_scanner.api.router import ScanResponse
+
+        resp = ScanResponse(
+            scan_id="1",
+            skill_name="s",
+            is_safe=True,
+            max_severity="SAFE",
+            findings_count=0,
+            scan_duration_seconds=0.0,
+            timestamp="t",
+            findings=[],
+            scan_metadata={"virustotal_private_analyses": [{"status": "queued"}]},
+        )
+        assert resp.scan_metadata["virustotal_private_analyses"][0]["status"] == "queued"
+
+
 class TestMaxOutputTokensPolicy:
     """Verify max_output_tokens in scan policy and YAML round-trip."""
 

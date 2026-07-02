@@ -196,7 +196,11 @@ class ScanRequest(BaseModel):
     llm_provider: str | None = Field("anthropic", description="LLM provider (anthropic or openai)")
     use_behavioral: bool = Field(False, description="Enable behavioral analyzer")
     use_virustotal: bool = Field(False, description="Enable VirusTotal binary file scanning")
-    vt_upload_files: bool = Field(False, description="Upload unknown files to VirusTotal")
+    vt_upload_files: bool = Field(False, description="Upload unknown files to public VirusTotal")
+    vt_private_scan: bool = Field(
+        False,
+        description="Submit binaries only to VirusTotal Private Scanning (requires a Private Scanning license)",
+    )
     use_aidefense: bool = Field(False, description="Enable AI Defense analyzer")
     aidefense_api_url: str | None = Field(None, description="AI Defense API URL")
     use_trigger: bool = Field(False, description="Enable trigger specificity analysis")
@@ -215,6 +219,7 @@ class ScanResponse(BaseModel):
     scan_duration_seconds: float
     timestamp: str
     findings: list[dict]
+    scan_metadata: dict | None = None
 
 
 class HealthResponse(BaseModel):
@@ -241,6 +246,7 @@ class BatchScanRequest(BaseModel):
     use_behavioral: bool = False
     use_virustotal: bool = False
     vt_upload_files: bool = False
+    vt_private_scan: bool = False
     use_aidefense: bool = False
     aidefense_api_url: str | None = None
     use_trigger: bool = False
@@ -286,6 +292,7 @@ def _build_analyzers(
     use_virustotal: bool = False,
     vt_api_key: str | None = None,
     vt_upload_files: bool = False,
+    vt_private_scan: bool = False,
     use_aidefense: bool = False,
     aidefense_api_key: str | None = None,
     aidefense_api_url: str | None = None,
@@ -293,6 +300,8 @@ def _build_analyzers(
     llm_consensus_runs: int = 1,
 ):
     """Build the analyzer list — delegates to the centralized factory."""
+    if vt_upload_files and vt_private_scan:
+        raise ValueError("vt_upload_files and vt_private_scan are mutually exclusive")
     return build_analyzers(
         policy,
         custom_yara_rules_path=custom_rules,
@@ -302,6 +311,7 @@ def _build_analyzers(
         use_virustotal=use_virustotal,
         vt_api_key=vt_api_key,
         vt_upload_files=vt_upload_files,
+        vt_private_scan=vt_private_scan,
         use_aidefense=use_aidefense,
         aidefense_api_key=aidefense_api_key,
         aidefense_api_url=aidefense_api_url,
@@ -414,6 +424,7 @@ async def scan_skill(
             use_virustotal=request.use_virustotal,
             vt_api_key=vt_api_key,
             vt_upload_files=request.vt_upload_files,
+            vt_private_scan=request.vt_private_scan,
             use_aidefense=request.use_aidefense,
             aidefense_api_key=aidefense_api_key,
             aidefense_api_url=request.aidefense_api_url,
@@ -469,6 +480,7 @@ async def scan_skill(
             scan_duration_seconds=result.scan_duration_seconds,
             timestamp=result.timestamp.isoformat(),
             findings=[f.to_dict() for f in result.findings],
+            scan_metadata=result.scan_metadata,
         )
 
     except SkillLoadError as e:
@@ -490,7 +502,8 @@ async def scan_uploaded_skill(
     use_behavioral: bool = Form(False, description="Enable behavioral analyzer"),
     use_virustotal: bool = Form(False, description="Enable VirusTotal scanner"),
     vt_api_key: str | None = Header(None, alias="X-VirusTotal-Key"),
-    vt_upload_files: bool = Form(False, description="Upload unknown files to VirusTotal"),
+    vt_upload_files: bool = Form(False, description="Upload unknown files to public VirusTotal"),
+    vt_private_scan: bool = Form(False, description="Submit binaries only to VirusTotal Private Scanning"),
     use_aidefense: bool = Form(False, description="Enable AI Defense analyzer"),
     aidefense_api_key: str | None = Header(None, alias="X-AIDefense-Key"),
     aidefense_api_url: str | None = Form(None, description="AI Defense API URL"),
@@ -585,6 +598,7 @@ async def scan_uploaded_skill(
             use_behavioral=use_behavioral,
             use_virustotal=use_virustotal,
             vt_upload_files=vt_upload_files,
+            vt_private_scan=vt_private_scan,
             use_aidefense=use_aidefense,
             aidefense_api_url=aidefense_api_url,
             use_trigger=use_trigger,
@@ -670,6 +684,7 @@ def run_batch_scan(
             use_virustotal=request.use_virustotal,
             vt_api_key=vt_api_key,
             vt_upload_files=request.vt_upload_files,
+            vt_private_scan=request.vt_private_scan,
             use_aidefense=request.use_aidefense,
             aidefense_api_key=aidefense_api_key,
             aidefense_api_url=request.aidefense_api_url,
